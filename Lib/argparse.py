@@ -1419,7 +1419,8 @@ class _SubParsersAction(Action):
     def _get_subactions(self):
         return self._choices_actions
 
-    def __call__(self, parser, namespace, values, option_string=None):
+    def __call__(self, parser, namespace, values, option_string=None, *,
+                 defaulted=None):
         parser_name = values[0]
         arg_strings = values[1:]
 
@@ -1444,11 +1445,25 @@ class _SubParsersAction(Action):
         # store any unrecognized options on the object, so that the top
         # level parser can decide what to do with them
 
-        # In case this subparser defines new defaults, we parse them
-        # in a new namespace object and then update the original
-        # namespace for the relevant parts.
-        subnamespace, arg_strings = subparser.parse_known_args(arg_strings, None)
+        # Parse the child in isolation, then merge its explicit values and
+        # fill defaults where the parent has no caller or command-line value.
+        subdefaults = set()
+        parse = subparser.parse_known_args
+        if (defaulted is not None and
+                getattr(parse, '__func__', None) is ArgumentParser.parse_known_args):
+            subnamespace, arg_strings = subparser._parse_known_args2(
+                arg_strings, None, intermixed=False, defaulted=subdefaults)
+        else:
+            # A custom parser can override parse_known_args.
+            subnamespace, arg_strings = parse(arg_strings, None)
         for key, value in vars(subnamespace).items():
+            if defaulted is not None:
+                if key in subdefaults:
+                    if key not in defaulted and hasattr(namespace, key):
+                        continue
+                    defaulted.add(key)
+                else:
+                    defaulted.discard(key)
             setattr(namespace, key, value)
 
         if arg_strings:
@@ -2165,7 +2180,7 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
     def parse_known_args(self, args=None, namespace=None):
         return self._parse_known_args2(args, namespace, intermixed=False)
 
-    def _parse_known_args2(self, args, namespace, intermixed):
+    def _parse_known_args2(self, args, namespace, intermixed, *, defaulted=None):
         if args is None:
             # args default to the system args
             args = _sys.argv[1:]
@@ -2177,33 +2192,41 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
         if namespace is None:
             namespace = Namespace()
 
+        # Record which attributes came from parser defaults in this parse.
+        if defaulted is None:
+            defaulted = set()
+
         # add any action defaults that aren't present
         for action in self._actions:
             if action.dest is not SUPPRESS:
                 if not hasattr(namespace, action.dest):
                     if action.default is not SUPPRESS:
                         setattr(namespace, action.dest, action.default)
+                        defaulted.add(action.dest)
 
         # add any parser defaults that aren't present
         for dest in self._defaults:
             if not hasattr(namespace, dest):
                 setattr(namespace, dest, self._defaults[dest])
+                defaulted.add(dest)
 
         # parse the arguments and exit if there are any errors
         if self.exit_on_error:
             try:
-                namespace, args = self._parse_known_args(args, namespace, intermixed)
+                namespace, args = self._parse_known_args(
+                    args, namespace, intermixed, defaulted)
             except ArgumentError as err:
                 self.error(str(err))
         else:
-            namespace, args = self._parse_known_args(args, namespace, intermixed)
+            namespace, args = self._parse_known_args(
+                args, namespace, intermixed, defaulted)
 
         if hasattr(namespace, _UNRECOGNIZED_ARGS_ATTR):
             args.extend(getattr(namespace, _UNRECOGNIZED_ARGS_ATTR))
             delattr(namespace, _UNRECOGNIZED_ARGS_ATTR)
         return namespace, args
 
-    def _parse_known_args(self, arg_strings, namespace, intermixed):
+    def _parse_known_args(self, arg_strings, namespace, intermixed, defaulted):
         # replace arg strings that are file references
         if self.fromfile_prefix_chars is not None:
             arg_strings = self._read_args_from_files(arg_strings)
@@ -2268,7 +2291,13 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
             # take the action if we didn't receive a SUPPRESS value
             # (e.g. from a default)
             if argument_values is not SUPPRESS:
-                action(self, namespace, argument_values, option_string)
+                if action in seen_non_default_actions:
+                    defaulted.discard(action.dest)
+                if type(action).__call__ is _SubParsersAction.__call__:
+                    action(self, namespace, argument_values, option_string,
+                           defaulted=defaulted)
+                else:
+                    action(self, namespace, argument_values, option_string)
 
         # function to convert arg_strings into an optional action
         def consume_optional(start_index):

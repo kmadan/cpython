@@ -1,0 +1,3 @@
+An omitted :mod:`argparse` subcommand option now preserves the value on a
+caller-provided namespace. Explicit subcommand options still override those
+values.
