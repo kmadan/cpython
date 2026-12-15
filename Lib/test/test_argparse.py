@@ -2875,6 +2875,41 @@ class TestAddSubparsers(TestCase):
         self.assertEqual(C.w, 7)
         self.assertEqual(C.x, 'b')
 
+    def test_subparser_preserves_caller_namespace(self):
+        parser = ErrorRaisingArgumentParser()
+        child = parser.add_subparsers().add_parser('example')
+        child.add_argument('--flag', default=10)
+
+        caller_values = (20, None, False, 0)
+        actual_values = []
+        for value in caller_values:
+            namespace = NS(flag=value)
+            result = parser.parse_args(['example'], namespace=namespace)
+            self.assertIs(result, namespace)
+            actual_values.append((type(result.flag), result.flag))
+
+        namespace = NS(flag=20)
+        result, extras = parser.parse_known_args(
+            ['example', '--unknown'], namespace=namespace)
+        self.assertIs(result, namespace)
+        self.assertEqual(extras, ['--unknown'])
+        known_value = result.flag
+
+        namespace = NS()
+        result = parser.parse_args(['example'], namespace=namespace)
+        self.assertIs(result, namespace)
+        self.assertEqual(result.flag, 10)
+        self.assertEqual(parser.parse_args(['example']).flag, 10)
+
+        namespace = NS(flag=20)
+        result = parser.parse_args(['example', '--flag', '30'],
+                                   namespace=namespace)
+        self.assertIs(result, namespace)
+        self.assertEqual(result.flag, '30')
+
+        self.assertEqual((actual_values, known_value),
+                         ([(type(value), value) for value in caller_values], 20))
+
     def test_abbreviation(self):
         parser = ErrorRaisingArgumentParser()
         parser.add_argument('--foodle')
