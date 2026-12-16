@@ -1427,20 +1427,6 @@ class _SubParsersAction(Action):
     def _get_subactions(self):
         return self._choices_actions
 
-    def _get_option_dests(self):
-        parsers = list(self._name_parser_map.values())
-        seen = set()
-        while parsers:
-            subparser = parsers.pop()
-            if id(subparser) in seen:
-                continue
-            seen.add(id(subparser))
-            for action in subparser._actions:
-                if action.option_strings and action.dest is not SUPPRESS:
-                    yield action.dest
-                elif isinstance(action, _SubParsersAction):
-                    parsers.extend(action._name_parser_map.values())
-
     def __call__(self, parser, namespace, values, option_string=None):
         parser_name = values[0]
         arg_strings = values[1:]
@@ -1473,10 +1459,9 @@ class _SubParsersAction(Action):
         child_parse = None
         token = None
         if (active_parse is not None and active_parse.parser is parser
-                and active_parse.namespace is namespace
-                and active_parse.preserved_dests):
+                and active_parse.namespace is namespace):
             child_parse = _SubparserParse(
-                subparser, None, active_parse.preserved_dests, {})
+                subparser, None, active_parse.caller, {})
             context = _subparser_contexts['namespace']
             token = context.set(child_parse)
         try:
@@ -1489,7 +1474,8 @@ class _SubParsersAction(Action):
         if child_parse is not None and child_parse.namespace is subnamespace:
             omitted_defaults = child_parse.omitted_defaults
         for key, value in vars(subnamespace).items():
-            if key in omitted_defaults and value is omitted_defaults[key]:
+            if key in omitted_defaults and _unchanged_default(
+                    value, omitted_defaults[key]):
                 continue
             if active_parse is not None and active_parse.namespace is namespace:
                 if active_parse.omitted_defaults is not None:
@@ -1598,11 +1584,45 @@ class Namespace(_AttributeHolder):
         return new
 
 
+class _CallerNamespace:
+    def __init__(self, namespace):
+        self.namespace = namespace
+        self.original_dests = set(getattr(namespace, '__dict__', ()))
+        self.defaulted_dests = set()
+
+    def has(self, dest):
+        if dest in self.original_dests:
+            return True
+        if (dest in self.defaulted_dests
+                or dest in getattr(self.namespace, '__dict__', ())):
+            return False
+        # Check slots and class attributes only for a selected option.
+        return hasattr(self.namespace, dest)
+
+
+class _SubparserNamespace(Namespace):
+    def __setattr__(self, dest, value):
+        super().__setattr__(dest, value)
+        active = _get_subparser_context()
+        if (active is not None and active.namespace is self
+                and active.omitted_defaults is not None):
+            active.omitted_defaults.pop(dest, None)
+
+
+def _unchanged_default(value, omitted):
+    original, items = omitted
+    if value is not original:
+        return False
+    # Custom actions can mutate a list without assigning to its destination.
+    return items is None or (len(items) == list.__len__(value) and all(
+        before is after for before, after in zip(items, list.__iter__(value))))
+
+
 class _SubparserParse:
-    def __init__(self, parser, namespace, preserved_dests, omitted_defaults):
+    def __init__(self, parser, namespace, caller, omitted_defaults):
         self.parser = parser
         self.namespace = namespace
-        self.preserved_dests = preserved_dests
+        self.caller = caller
         self.omitted_defaults = omitted_defaults
 
 
@@ -2227,26 +2247,21 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
             args = list(args)
 
         # Determine which destinations the caller supplied before adding defaults.
-        preserved_dests = ()
+        caller = None
         omitted_defaults = None
         active_parse = _get_subparser_context()
         if (active_parse is not None and active_parse.parser is self
                 and active_parse.namespace is None):
             if namespace is None:
-                namespace = Namespace()
+                namespace = _SubparserNamespace()
             active_parse.namespace = namespace
-            preserved_dests = active_parse.preserved_dests
+            caller = active_parse.caller
             omitted_defaults = active_parse.omitted_defaults
         elif namespace is None:
             namespace = Namespace()
-        elif self._subparsers is not None:
-            subparser_dests = {
-                dest for action in self._actions
-                if isinstance(action, _SubParsersAction)
-                for dest in action._get_option_dests()
-            }
-            preserved_dests = {dest for dest in subparser_dests
-                               if hasattr(namespace, dest)}
+        elif any(isinstance(action, _SubParsersAction)
+                 for action in self._actions):
+            caller = _CallerNamespace(namespace)
 
         # add any action defaults that aren't present
         for action in self._actions:
@@ -2255,25 +2270,32 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
                     if action.default is not SUPPRESS:
                         setattr(namespace, action.dest, action.default)
                         if (omitted_defaults is not None and action.option_strings
-                                and action.dest in preserved_dests):
-                            omitted_defaults[action.dest] = action.default
+                                and caller.has(action.dest)):
+                            default = action.default
+                            items = (tuple(list.__iter__(default))
+                                     if isinstance(default, list) else None)
+                            omitted_defaults[action.dest] = (default, items)
+                        elif caller is not None and caller.namespace is namespace:
+                            caller.defaulted_dests.add(action.dest)
 
         # add any parser defaults that aren't present
         for dest in self._defaults:
             if not hasattr(namespace, dest):
                 setattr(namespace, dest, self._defaults[dest])
+                if caller is not None and caller.namespace is namespace:
+                    caller.defaulted_dests.add(dest)
 
         # Share the caller destinations with subparsers without changing the
         # parser or action call signatures. Create the context only when needed.
         token = None
-        if preserved_dests or active_parse is not None:
+        if caller is not None or active_parse is not None:
             context = _subparser_contexts.get('namespace')
             if context is None:
                 context = _subparser_contexts.setdefault(
                     'namespace',
                     contextvars.ContextVar('argparse_namespace', default=None))
             token = context.set(_SubparserParse(
-                self, namespace, preserved_dests, omitted_defaults))
+                self, namespace, caller, omitted_defaults))
         try:
             namespace, args = self._parse_known_args(args, namespace, intermixed)
         except ArgumentError as err:
@@ -2575,7 +2597,8 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
                     # only if it was defined already in the namespace
                     if (omitted_defaults is not None
                             and action.dest in omitted_defaults
-                            and action.default is omitted_defaults[action.dest]):
+                            and _unchanged_default(action.default,
+                                                   omitted_defaults[action.dest])):
                         continue
                     if (action.default is not None and
                         isinstance(action.default, str) and
