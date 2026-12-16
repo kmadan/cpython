@@ -1569,6 +1569,14 @@ class Namespace(_AttributeHolder):
         for name in kwargs:
             setattr(self, name, kwargs[name])
 
+    def __setattr__(self, dest, value):
+        super().__setattr__(dest, value)
+        # A custom subparser action can write another action's destination.
+        active = _get_subparser_context()
+        if (active is not None and active.namespace is self
+                and active.omitted_defaults is not None):
+            active.omitted_defaults.pop(dest, None)
+
     def __eq__(self, other):
         if not isinstance(other, Namespace):
             return NotImplemented
@@ -1598,15 +1606,6 @@ class _CallerNamespace:
             return False
         # Check slots and class attributes only for a selected option.
         return hasattr(self.namespace, dest)
-
-
-class _SubparserNamespace(Namespace):
-    def __setattr__(self, dest, value):
-        super().__setattr__(dest, value)
-        active = _get_subparser_context()
-        if (active is not None and active.namespace is self
-                and active.omitted_defaults is not None):
-            active.omitted_defaults.pop(dest, None)
 
 
 def _unchanged_default(value, omitted):
@@ -2253,7 +2252,7 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
         if (active_parse is not None and active_parse.parser is self
                 and active_parse.namespace is None):
             if namespace is None:
-                namespace = _SubparserNamespace()
+                namespace = Namespace()
             active_parse.namespace = namespace
             caller = active_parse.caller
             omitted_defaults = active_parse.omitted_defaults
