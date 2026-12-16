@@ -26,7 +26,8 @@ class TestSubparserCompatibility(unittest.TestCase):
 
         parser = argparse.ArgumentParser()
         child = parser.add_subparsers().add_parser('run')
-        child.add_argument('--items', default=[])
+        default_items = []
+        child.add_argument('--items', default=default_items)
         child.add_argument('--add-item', action=AddItem)
 
         namespace = argparse.Namespace(items=['caller'])
@@ -34,6 +35,7 @@ class TestSubparserCompatibility(unittest.TestCase):
                                    namespace=namespace)
 
         self.assertIs(result, namespace)
+        self.assertIs(result.items, default_items)
         self.assertEqual(result.items, ['x'])
 
     def test_unselected_subparser_does_not_read_namespace_property(self):
@@ -57,6 +59,7 @@ class TestSubparserCompatibility(unittest.TestCase):
 
         self.assertIs(result, namespace)
         self.assertEqual(reads, [])
+        self.assertNotIn('unused', vars(result))
 
     def test_explicit_child_store_replaces_caller_value(self):
         parser = argparse.ArgumentParser()
