@@ -1419,7 +1419,8 @@ class _SubParsersAction(Action):
     def _get_subactions(self):
         return self._choices_actions
 
-    def __call__(self, parser, namespace, values, option_string=None):
+    def __call__(self, parser, namespace, values, option_string=None, *,
+                 caller=None):
         parser_name = values[0]
         arg_strings = values[1:]
 
@@ -1444,12 +1445,34 @@ class _SubParsersAction(Action):
         # store any unrecognized options on the object, so that the top
         # level parser can decide what to do with them
 
-        # In case this subparser defines new defaults, we parse them
-        # in a new namespace object and then update the original
-        # namespace for the relevant parts.
-        subnamespace, arg_strings = subparser.parse_known_args(arg_strings, None)
+        # Start with the destinations the caller supplied, leaving defaults
+        # added by the parent out of the child's namespace.
+        supplied = {}
+        subnamespace = None
+        if caller is not None:
+            source, dests = caller
+            child_dests = set(subparser._defaults)
+            child_dests.update(action.dest for action in subparser._actions)
+            missing = object()
+            for dest in dests & child_dests:
+                value = getattr(namespace, dest, missing)
+                if value is missing:
+                    value = getattr(source, dest, missing)
+                if value is not missing:
+                    supplied[dest] = value
+            subnamespace = Namespace()
+            vars(subnamespace).update(supplied)
+        parse_known_args = subparser.parse_known_args
+        if (caller is not None and getattr(parse_known_args, '__func__', None)
+                is ArgumentParser.parse_known_args):
+            subnamespace, arg_strings = subparser._parse_known_args2(
+                arg_strings, subnamespace, intermixed=False,
+                caller=caller, inherited=supplied)
+        else:
+            subnamespace, arg_strings = parse_known_args(arg_strings, subnamespace)
         for key, value in vars(subnamespace).items():
-            setattr(namespace, key, value)
+            if key not in supplied or value is not supplied[key]:
+                setattr(namespace, key, value)
 
         if arg_strings:
             if not hasattr(namespace, _UNRECOGNIZED_ARGS_ATTR):
@@ -2165,7 +2188,8 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
     def parse_known_args(self, args=None, namespace=None):
         return self._parse_known_args2(args, namespace, intermixed=False)
 
-    def _parse_known_args2(self, args, namespace, intermixed):
+    def _parse_known_args2(self, args, namespace, intermixed, *,
+                           caller=None, inherited=()):
         if args is None:
             # args default to the system args
             args = _sys.argv[1:]
@@ -2176,34 +2200,48 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
         # default Namespace built from parser defaults
         if namespace is None:
             namespace = Namespace()
+        elif caller is None and any(isinstance(action, _SubParsersAction)
+                                    for action in self._actions):
+            # Capture caller destinations before the parser adds defaults.
+            names = (vars(namespace) if type(namespace) is Namespace
+                     else dir(namespace))
+            caller = namespace, frozenset(names)
 
         # add any action defaults that aren't present
+        child_defaults = {}
         for action in self._actions:
             if action.dest is not SUPPRESS:
                 if not hasattr(namespace, action.dest):
                     if action.default is not SUPPRESS:
                         setattr(namespace, action.dest, action.default)
+                elif action.dest in inherited and action.default is not SUPPRESS:
+                    child_defaults.setdefault(action.dest, action.default)
 
         # add any parser defaults that aren't present
-        for dest in self._defaults:
+        for dest, value in self._defaults.items():
             if not hasattr(namespace, dest):
-                setattr(namespace, dest, self._defaults[dest])
+                setattr(namespace, dest, value)
+            elif dest in inherited:
+                child_defaults.setdefault(dest, value)
+
+        child_defaults = {dest: child_defaults.get(dest) for dest in inherited}
 
         # parse the arguments and exit if there are any errors
-        if self.exit_on_error:
-            try:
-                namespace, args = self._parse_known_args(args, namespace, intermixed)
-            except ArgumentError as err:
-                self.error(str(err))
-        else:
-            namespace, args = self._parse_known_args(args, namespace, intermixed)
+        try:
+            namespace, args = self._parse_known_args(
+                args, namespace, intermixed, caller, child_defaults)
+        except ArgumentError as err:
+            if not self.exit_on_error:
+                raise
+            self.error(str(err))
 
         if hasattr(namespace, _UNRECOGNIZED_ARGS_ATTR):
             args.extend(getattr(namespace, _UNRECOGNIZED_ARGS_ATTR))
             delattr(namespace, _UNRECOGNIZED_ARGS_ATTR)
         return namespace, args
 
-    def _parse_known_args(self, arg_strings, namespace, intermixed):
+    def _parse_known_args(self, arg_strings, namespace, intermixed,
+                          caller, child_defaults):
         # replace arg strings that are file references
         if self.fromfile_prefix_chars is not None:
             arg_strings = self._read_args_from_files(arg_strings)
@@ -2250,6 +2288,7 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
         seen_actions = set()
         seen_non_default_actions = set()
         warned = set()
+        caller_dests = caller[1] if caller is not None else ()
 
         def take_action(action, argument_strings, option_string=None):
             seen_actions.add(action)
@@ -2268,7 +2307,25 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
             # take the action if we didn't receive a SUPPRESS value
             # (e.g. from a default)
             if argument_values is not SUPPRESS:
-                action(self, namespace, argument_values, option_string)
+                if (caller is not None and isinstance(action, _SubParsersAction) and
+                        type(action).__call__ is _SubParsersAction.__call__):
+                    action(self, namespace, argument_values, option_string,
+                           caller=caller)
+                else:
+                    dest = action.dest
+                    action_type = type(action)
+                    # A custom action can mutate any inherited value in place.
+                    # Keep that state for actions that run after it.
+                    if child_defaults and action_type.__module__ != __name__:
+                        child_defaults.clear()
+                    # Keep the child's usual starting point on the first
+                    # explicit use of a built-in accumulating action.
+                    if dest in child_defaults:
+                        default = child_defaults.pop(dest)
+                        if action_type in (_AppendAction, _AppendConstAction,
+                                           _CountAction, _ExtendAction):
+                            setattr(namespace, dest, default)
+                    action(self, namespace, argument_values, option_string)
 
         # function to convert arg_strings into an optional action
         def consume_optional(start_index):
@@ -2481,7 +2538,8 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
                     # parsing arguments to avoid calling convert functions
                     # twice (which may fail) if the argument was given, but
                     # only if it was defined already in the namespace
-                    if (action.default is not None and
+                    if (action.dest not in caller_dests and
+                        action.default is not None and
                         isinstance(action.default, str) and
                         hasattr(namespace, action.dest) and
                         action.default is getattr(namespace, action.dest)):
